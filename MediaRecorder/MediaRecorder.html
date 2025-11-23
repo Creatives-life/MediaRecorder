@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Live Video Recorder - Auto Save as MP4</title>
+<script src="https://unpkg.com/@ffmpeg/ffmpeg@0.11.0/dist/ffmpeg.min.js"></script>
+<style>
+  body {font-family: Arial, sans-serif; max-width: 1000px; margin: 0 auto; padding: 20px; background:#f5f5f5;}
+  h1 {text-align:center;}
+  #previewCanvas {max-width:90vw; max-height:80vh; background:#000; border:3px solid #333; border-radius:10px; display:block; margin:20px auto;}
+  #controls {background:white; padding:25px; border-radius:10px; box-shadow:0 4px 20px rgba(0,0,0,0.15);}
+  label {display:block; margin:12px 0 6px; font-weight:bold;}
+  input, select {width:100%; padding:10px; box-sizing:border-box; border-radius:6px; border:1px solid #ccc;}
+  .row {display:flex; gap:12px;}
+  .col {flex:1;}
+  button {background:#0066ff; color:white; border:none; padding:12px 18px; margin:10px 10px 10px 0; border-radius:6px; cursor:pointer; font-size:15px;}
+  button:hover {background:#0052cc;}
+  button:disabled {background:#999; cursor:not-allowed;}
+  #status {margin-top:14px; padding:10px; background:#e0f7fa; border-radius:6px; display:none;}
+  #logoPreview {max-width:200px; margin-top:10px; display:none;}
+</style>
+</head>
+<body>
+
+<h1>Live Recorder</h1>
+<canvas id="previewCanvas"></canvas>
+
+<div id="controls">
+  <label>Aspect Ratio</label>
+  <select id="aspectRatio">
+    <option value="16:9" selected>Horizontal 16:9</option>
+    <option value="9:16">Vertical 9:16 (Reels/TikTok)</option>
+  </select>
+
+  <label>Quality</label>
+  <select id="quality">
+    <option value="480">SD (480p)</option>
+    <option value="720" selected>HD (720p)</option>
+    <option value="1080">Full HD (1080p)</option>
+  </select>
+
+  <label>Logo (optional)</label>
+  <input type="file" id="logoFile" accept="image/*">
+  <img id="logoPreview" src="" alt="Logo preview">
+
+  <label>Text Overlay (optional)</label>
+  <input type="text" id="textOverlay" placeholder="Your text here">
+
+  <div class="row" style="margin-top:8px;">
+    <div class="col">
+      <label>Text Size (px)</label>
+      <input type="number" id="textSize" value="48" min="8" max="400">
+    </div>
+    <div class="col">
+      <label>Text Color</label>
+      <input type="color" id="textColor" value="#ffffff">
+    </div>
+  </div>
+
+  <label style="margin-top:10px;">Text Position</label>
+  <select id="textPosition">
+    <option value="bottom-left" selected>Bottom Left</option>
+    <option value="bottom-right">Bottom Right</option>
+    <option value="top-left">Top Left</option>
+    <option value="top-right">Top Right</option>
+    <option value="center">Center</option>
+  </select>
+
+  <div style="margin:12px 0;">
+    <label><input type="checkbox" id="useLogo" checked> Show logo</label>
+    <label><input type="checkbox" id="useText" checked> Show text</label>
+  </div>
+
+  <button id="startCamera">Start Camera</button>
+  <button id="startRec" disabled>Start Recording</button>
+  <button id="stopRec" disabled>Stop Recording</button>
+
+  <div id="status"></div>
+</div>
+
+<script>
+  const { createFFmpeg, fetchFile } = FFmpeg;
+  const ffmpeg = createFFmpeg({ log: false });
+  let ffmpegLoaded = false;
+
+  async function loadFFmpeg() {
+    if (!ffmpegLoaded) {
+      statusEl.style.display = 'block';
+      statusEl.textContent = 'Loading video converter... (first time only)';
+      try { await ffmpeg.load(); } catch(e) {
+        // If load fails (offline), we will still allow webm download
+        console.warn('ffmpeg load failed:', e);
+      }
+      ffmpegLoaded = true;
+      statusEl.style.display = 'none';
+    }
+  }
+  // load on demand when conversion needed; optional to call here
+  // loadFFmpeg();
+
+  // Elements
+  const canvas = document.getElementById('previewCanvas');
+  const ctx = canvas.getContext('2d');
+  const video = document.createElement('video');
+  video.autoplay = true; video.muted = true; video.playsInline = true;
+
+  const aspectRatio = document.getElementById('aspectRatio');
+  const quality = document.getElementById('quality');
+  const logoFile = document.getElementById('logoFile');
+  const logoPreview = document.getElementById('logoPreview');
+  const textOverlay = document.getElementById('textOverlay');
+  const useLogo = document.getElementById('useLogo');
+  const useText = document.getElementById('useText');
+
+  const startCamBtn = document.getElementById('startCamera');
+  const startRecBtn = document.getElementById('startRec');
+  const stopRecBtn = document.getElementById('stopRec');
+
+  const textSizeEl = document.getElementById('textSize');
+  const textColorEl = document.getElementById('textColor');
+  const textPositionEl = document.getElementById('textPosition');
+  const statusEl = document.getElementById('status');
+
+  const resolutions = {
+    "16:9": {480: {w:854,h:480}, 720:{w:1280,h:720}, 1080:{w:1920,h:1080}},
+    "9:16": {480: {w:480,h:854}, 720:{w:720,h:1280}, 1080:{w:1080,h:1920}}
+  };
+
+  let stream = null;
+  let recorder = null;
+  let chunks = [];
+  const logoImg = new Image();
+
+  logoFile.addEventListener('change', e => {
+    if (e.target.files && e.target.files[0]) {
+      const url = URL.createObjectURL(e.target.files[0]);
+      logoImg.src = url;
+      logoPreview.src = url;
+      logoPreview.style.display = 'block';
+    }
+  });
+
+  // draw loop (clear first)
+  function draw() {
+    if (!video.videoWidth || !video.videoHeight) {
+      requestAnimationFrame(draw);
+      return;
+    }
+
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    // cover/crop behavior to fill canvas
+    const scale = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+    const sw = video.videoWidth * scale;
+    const sh = video.videoHeight * scale;
+    const sx = (canvas.width - sw) / 2;
+    const sy = (canvas.height - sh) / 2;
+    ctx.drawImage(video, sx, sy, sw, sh);
+
+    // text
+    if (useText.checked && textOverlay.value.trim()) {
+      const size = Math.max(8, Number(textSizeEl.value) || 48);
+      ctx.font = `bold ${size}px Arial, sans-serif`;
+      ctx.fillStyle = textColorEl.value || '#ffffff';
+      ctx.strokeStyle = 'rgba(0,0,0,0.7)';
+      ctx.lineWidth = Math.max(1, size / 12);
+      ctx.textBaseline = 'middle';
+
+      // compute position
+      const pad = Math.max(canvas.width * 0.03, 12);
+      let x = pad, y = canvas.height - pad;
+      const pos = textPositionEl.value || 'bottom-left';
+      if (pos === 'bottom-left') { ctx.textAlign = 'left'; x = pad; y = canvas.height - pad; }
+      else if (pos === 'bottom-right') { ctx.textAlign = 'right'; x = canvas.width - pad; y = canvas.height - pad; }
+      else if (pos === 'top-left') { ctx.textAlign = 'left'; x = pad; y = pad + size/2; }
+      else if (pos === 'top-right') { ctx.textAlign = 'right'; x = canvas.width - pad; y = pad + size/2; }
+      else if (pos === 'center') { ctx.textAlign = 'center'; x = canvas.width/2; y = canvas.height/2; }
+
+      ctx.strokeText(textOverlay.value, x, y);
+      ctx.fillText(textOverlay.value, x, y);
+    }
+
+    // logo (bottom-right)
+    if (useLogo.checked && logoImg.src && logoImg.complete) {
+      const pad = Math.max(canvas.width * 0.03, 12);
+      const maxSize = Math.min(canvas.width, canvas.height) * 0.18;
+      const r = Math.min(maxSize / logoImg.naturalWidth, maxSize / logoImg.naturalHeight);
+      const w = logoImg.naturalWidth * r;
+      const h = logoImg.naturalHeight * r;
+      ctx.drawImage(logoImg, canvas.width - w - pad, canvas.height - h - pad, w, h);
+    }
+
+    requestAnimationFrame(draw);
+  }
+
+  // helper: check if canvas has a non-black center pixel (returns Promise<boolean>)
+  function canvasHasFrame() {
+    try {
+      const cx = Math.floor(canvas.width / 2);
+      const cy = Math.floor(canvas.height / 2);
+      const data = ctx.getImageData(cx, cy, 1, 1).data; // [r,g,b,a]
+      // treat a>0 and bright pixel as valid (not pure black)
+      return (data[3] !== 0) && (data[0] + data[1] + data[2] > 10);
+    } catch (e) {
+      // getImageData can throw cross-origin errors in some cases; treat as positive
+      return true;
+    }
+  }
+
+  // wait until canvas has a painted frame or timeout
+  async function waitForCanvasFrame(timeout = 1500) {
+    const start = performance.now();
+    while (performance.now() - start < timeout) {
+      if (canvasHasFrame()) return true;
+      // short pause
+      await new Promise(r => setTimeout(r, 50));
+    }
+    return canvasHasFrame();
+  }
+
+  // convert webm->mp4 (if ffmpeg available)
+  async function convertToMP4(webmBlob) {
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Converting to MP4...';
+    try {
+      if (!ffmpegLoaded) {
+        await ffmpeg.load();
+        ffmpegLoaded = true;
+      }
+      const inName = 'input.webm';
+      const outName = 'output.mp4';
+      ffmpeg.FS('writeFile', inName, await fetchFile(webmBlob));
+      await ffmpeg.run('-i', inName, '-c:v', 'libx264', '-preset', 'fast', '-crf', '23', outName);
+      const data = ffmpeg.FS('readFile', outName);
+      return new Blob([data.buffer], { type: 'video/mp4' });
+    } catch (e) {
+      console.warn('ffmpeg conversion failed or unavailable', e);
+      // if conversion fails, just return original webm
+      return webmBlob;
+    } finally {
+      statusEl.style.display = 'none';
+    }
+  }
+
+  // save blob to user's disk
+  function saveBlob(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    statusEl.style.display = 'block';
+    statusEl.textContent = `Saved: ${filename}`;
+    setTimeout(()=>statusEl.style.display='none', 3000);
+  }
+
+  // Start camera
+  startCamBtn.onclick = async () => {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+    if (recorder) try { recorder.stop(); } catch(e){}
+
+    const res = resolutions[aspectRatio.value][quality.value];
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: res.w }, height: { ideal: res.h } },
+        audio: true
+      });
+    } catch (err) {
+      alert('Camera access denied or not available: ' + (err && err.message));
+      return;
+    }
+
+    video.srcObject = stream;
+
+    // ensure video plays and has metadata; start draw after that
+    const playPromise = video.play();
+    video.onloadedmetadata = () => {
+      canvas.width = res.w;
+      canvas.height = res.h;
+    };
+    // wait until play resolves (some browsers require user gesture)
+    if (playPromise && playPromise.then) {
+      try { await playPromise; } catch(e) { /* ignore */ }
+    }
+
+    // start draw loop and wait a tiny bit for first frame to render
+    draw();
+    // ensure at least one frame painted before enabling record
+    await new Promise(r => setTimeout(r, 120));
+    startRecBtn.disabled = false;
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Camera started';
+    setTimeout(()=>statusEl.style.display='none',1200);
+  };
+
+  // Start recording
+  startRecBtn.onclick = async () => {
+    if (!stream) { alert('Start camera first'); return; }
+    chunks = [];
+    startRecBtn.disabled = true;
+    stopRecBtn.disabled = true;
+
+    // give draw() a chance and ensure canvas has frame
+    const ok = await waitForCanvasFrame(1200);
+    if (!ok) {
+      // fallback: short wait
+      await new Promise(r => setTimeout(r, 200));
+    }
+
+    // capture canvas stream and mix audio
+    const canvasStream = canvas.captureStream(30);
+    const audioTrack = (stream && stream.getAudioTracks && stream.getAudioTracks()[0]) || null;
+    const finalStream = new MediaStream();
+    // add video track(s) from canvas
+    canvasStream.getVideoTracks().forEach(t => finalStream.addTrack(t));
+    if (audioTrack) finalStream.addTrack(audioTrack);
+
+    // choose supported mime
+    let options = { mimeType: 'video/webm;codecs=vp9' };
+    if (!MediaRecorder.isTypeSupported(options.mimeType)) {
+      options.mimeType = 'video/webm;codecs=vp8';
+      if (!MediaRecorder.isTypeSupported(options.mimeType)) {
+        options.mimeType = 'video/webm';
+      }
+    }
+
+    try {
+      recorder = new MediaRecorder(finalStream, options);
+    } catch (e) {
+      alert('MediaRecorder is not supported in this browser with chosen options: ' + e);
+      startRecBtn.disabled = false;
+      return;
+    }
+
+    recorder.ondataavailable = ev => { if (ev.data && ev.data.size) chunks.push(ev.data); };
+    recorder.onstop = async () => {
+      stopRecBtn.disabled = true;
+      startRecBtn.disabled = false;
+
+      const blob = new Blob(chunks, { type: options.mimeType });
+      // try convert to mp4 (best effort)
+      const finalBlob = await convertToMP4(blob);
+      const orientation = aspectRatio.value === '16:9' ? 'landscape' : 'portrait';
+      const filename = `video-${orientation}-${quality.value}p-${new Date().toISOString().slice(0,19).replace(/:/g,'-')}.mp4`;
+      saveBlob(finalBlob, filename);
+    };
+
+    recorder.start(1000); // collect data every second
+    stopRecBtn.disabled = false;
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Recording...';
+  };
+
+  // Stop recording
+  stopRecBtn.onclick = () => {
+    try {
+      recorder && recorder.state !== 'inactive' && recorder.stop();
+    } catch(e){}
+    statusEl.style.display = 'block';
+    statusEl.textContent = 'Stopping...';
+  };
+
+  // clean up when leaving
+  window.addEventListener('beforeunload', () => {
+    try { stream && stream.getTracks().forEach(t=>t.stop()); } catch(e){}
+  });
+</script>
+</body>
+</html>
